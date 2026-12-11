@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, urlparse
 from datetime import datetime
 from pathlib import Path
 from search_features import location_label, result_snippet
+from backup_state import ui_status as backup_ui_status
 import psutil
 from opensearchpy import OpenSearch
 from PIL import Image, ImageDraw, ImageFont, ImageStat
@@ -850,6 +851,7 @@ def load_config():
 
 
 def save_config(cfg):
+    cfg = {**load_config(), **cfg}
     with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
         json.dump(cfg, f, indent=2)
 
@@ -1019,6 +1021,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .backup-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:12px; margin-top:12px; }
         .backup-item { padding:12px; background:#f2f4f7; border-radius:6px; overflow-wrap:anywhere; }
         .backup-item strong { display:block; margin-bottom:6px; }
+        .backup-health { background:#fff; border:1px solid #d0d5dd; border-left:4px solid #667085; border-radius:8px; padding:14px 18px; margin:12px 0; font-size:13px; line-height:1.7; overflow-wrap:anywhere; }
+        .backup-health.succeeded { border-left-color:#16803c; }
+        .backup-health.failed { border-left-color:#c4320a; }
+        .backup-health.running { border-left-color:#175cd3; }
+        #backupHeadline { display:block; font-size:15px; }
+        #backupError { color:#b42318; }
         .location-badge { font-size:11px; padding:4px 8px; border-radius:4px; background:#eaf2ff; color:#1849a9; white-space:nowrap; }
         .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0,0,0,0); }
         @media(max-width:700px) { .search-panel .search-box { flex-wrap:wrap; } .search-panel .search-box input { min-width:100%; box-sizing:border-box; } .search-filters label { flex:1; } .backup-details summary span { display:block; margin:4px 0 0; } }
@@ -1072,6 +1080,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="index-badge" id="indexStatusBadge">⏳ Indexing active in background...</div>
         </div>
 
+        <section class="backup-health" id="backupHealth" aria-live="polite">
+            <strong id="backupHeadline">Checking latest NAS backup attempt…</strong>
+            <div id="backupAttemptDate"></div>
+            <div>Destination: <span id="backupDestination">Checking configuration…</span></div>
+            <div id="backupAccess">Checking current destination accessibility…</div>
+            <div id="backupPreviousSuccess"></div>
+            <div id="backupScopeNote"></div>
+            <div id="backupError"></div>
+        </section>
         <details class="backup-details"><summary>Backup details <span>Latest recorded run · not live NAS verification</span></summary><div id="sanSummaryContainer"></div></details>
 
         {PAGINATION_TOP}
@@ -1134,6 +1151,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             _intendedScrollY = parseInt(sy||'0');
             checkStatus();
             setInterval(checkStatus, 2000);
+            checkBackupStatus();
+            setInterval(checkBackupStatus, 5000);
         });
 
         window.addEventListener('beforeunload', ()=>{
@@ -1305,6 +1324,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
         }
 
+        function backupDate(timestamp) {
+            return timestamp ? new Intl.DateTimeFormat('en-US', { timeZone:'America/Indiana/Indianapolis', dateStyle:'medium', timeStyle:'short' }).format(new Date(timestamp * 1000)) + ' Eastern' : 'Not recorded';
+        }
+
+        async function checkBackupStatus() {
+            try {
+                const response = await fetch('/api/backup_status', {cache:'no-store'});
+                if (!response.ok) throw new Error('Backup status unavailable');
+                const data = await response.json();
+                const attempt = data.latest_attempt;
+                const access = data.destination;
+                const box = document.getElementById('backupHealth');
+                let headline = 'No NAS backup attempt recorded';
+                let appearance = '';
+                if (attempt) {
+                    if (attempt.status === 'running') { headline = 'Latest NAS backup attempt: In progress'; appearance = 'running'; }
+                    else if (attempt.status === 'failed' || attempt.status === 'interrupted') { headline = 'Latest NAS backup attempt: Failed'; appearance = 'failed'; }
+                    else if (!data.target_matches_latest_attempt) { headline = 'Destination changed — latest backup was to a different destination'; }
+                    else if (attempt.status === 'succeeded') {
+                        if (access.accessible === false) { headline = 'Latest backup verified, but destination is currently inaccessible'; appearance = 'failed'; }
+                        else if (access.accessible === true && !access.checking) { headline = 'Latest NAS backup attempt: Succeeded and verified'; appearance = 'succeeded'; }
+                        else { headline = 'Latest backup verified — checking destination accessibility'; }
+                    }
+                    if (attempt.scope && attempt.scope !== 'All backups') headline += ' · ' + attempt.scope;
+                }
+                box.className = 'backup-health ' + appearance;
+                document.getElementById('backupHeadline').textContent = headline;
+                document.getElementById('backupAttemptDate').textContent = attempt ?
+                    (attempt.completed_at ? 'Last backup attempt: ' + backupDate(attempt.completed_at) : 'Backup started: ' + backupDate(attempt.started_at)) : '';
+                document.getElementById('backupDestination').textContent = data.configured_target || 'Not configured';
+                document.getElementById('backupAccess').textContent = access.accessible === true ?
+                    (access.checking ? 'Rechecking destination · last accessible ' : 'Destination accessible · checked ') + backupDate(access.checked_at) : access.accessible === false ?
+                    'Destination inaccessible · checked ' + backupDate(access.checked_at) : 'Checking destination accessibility…';
+                const previous = attempt && attempt.last_success;
+                document.getElementById('backupPreviousSuccess').textContent = previous && attempt.status !== 'succeeded' ?
+                    'Previous successful backup: ' + backupDate(previous.completed_at) + ' · ' + previous.target : '';
+                document.getElementById('backupError').textContent = (attempt && attempt.error) || access.error || '';
+                document.getElementById('backupScopeNote').textContent = [
+                    data.rotation_enabled ? 'Daily backups · retain ' + data.retention_limit + ' verified dates' : '',
+                    attempt && attempt.retention ? attempt.retention.retained + ' dated backups retained' : '',
+                    attempt && attempt.cloud_only_excluded ? attempt.cloud_only_excluded + ' cloud-only placeholder(s) excluded; contents are not stored locally.' : ''
+                ].filter(Boolean).join(' · ');
+            } catch (error) {
+                document.getElementById('backupHealth').className = 'backup-health failed';
+                document.getElementById('backupHeadline').textContent = 'Current backup status could not be checked';
+                document.getElementById('backupError').textContent = error.message;
+            }
+        }
+
         async function checkStatus() {
             try {
                 const res = await fetch('/api/status');
@@ -1337,7 +1405,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         btn.innerText = '⚡ Start Indexing';
                         if (data.status_message) {
                             badge.style.display = 'inline-block';
-                            badge.innerText = data.status_message;
+                            badge.innerText = 'Last run: ' + backupDate(data.timestamp) + ' · ' + (data.status === 'completed' ? 'Completed' : data.status === 'failed' ? 'Failed' : data.status_message);
                             if (data.status === 'completed') {
                                 badge.className = 'index-badge completed';
                                 badge.title = 'Indexing finished successfully';
@@ -1678,7 +1746,7 @@ def check_indexer_process_running():
         try:
             if p.info['name'] and 'python' in p.info['name'].lower():
                 cmd = p.info.get('cmdline') or []
-                if any('ingest_documents.py' in str(arg) for arg in cmd):
+                if any(os.path.basename(str(arg)) in ('ingest_documents.py', 'rerun_backups.py', 'retry_active_research_backup.py') for arg in cmd):
                     return True
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
@@ -1698,6 +1766,10 @@ class SearchHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         params = parse_qs(parsed.query)
+
+        if parsed.path == '/api/backup_status':
+            self.send_json(backup_ui_status())
+            return
 
         # API: Raw File Content Endpoint for In-Browser Document Viewer
         if parsed.path == '/api/raw_file':
@@ -1864,6 +1936,7 @@ class SearchHandler(SimpleHTTPRequestHandler):
                 "indexed": progress.get("indexed", 0),
                 "skipped": progress.get("skipped", 0),
                 "status_message": msg,
+                "timestamp": progress.get('timestamp'),
                 "san_summary": progress.get("san_summary", None)
             })
             return

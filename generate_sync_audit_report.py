@@ -90,7 +90,7 @@ def collect_fast_pairs(label, src_dir, dst_dir, max_files=None, progress_callbac
         return []
     exclude_names = {'__pycache__', '.git', 'node_modules', '.venv', 'venv', '.cache', '.cache_thumbnails', 'appdata', 'identified', 'scratch', 'temp'}
     exclude_exts = {'.csv', '.pyc', '.tmp', '.log', '.dat', '.cache'}
-    exclude_filenames = {'indexer_config.json', 'indexer_progress.json', 'sync_progress.json', 'robocopy_monitor.log', 'sync_audit_report.txt'}
+    exclude_filenames = {'.opensearch-backup.json', 'backup_state.lock', 'backup_state.json', 'indexer_config.json', 'indexer_progress.json', 'sync_progress.json', 'robocopy_monitor.log', 'indexer_run.log', 'sync_audit_report.txt'}
 
     pairs = []
     stack = [(src_dir, dst_dir, "")]
@@ -123,12 +123,13 @@ def collect_fast_pairs(label, src_dir, dst_dir, max_files=None, progress_callbac
     return pairs
 
 
-def generate_full_audit_report(progress_callback=None):
+def generate_full_audit_report(progress_callback=None, network_target=None):
     print("[*] Generating Fast Sync Audit Report...", flush=True)
     start_time = time.time()
     
     pairs = []
-    nas_target_dir = r"\\Synology_NAS\Videos and pics\Backups"
+    from backup_state import configured_target, DEFAULT_TARGET
+    nas_target_dir = network_target or configured_target() or DEFAULT_TARGET
 
     print(" -> Collecting file pairs for Local D:\\Backups vs NAS...", flush=True)
     b_pairs = collect_fast_pairs("SAN Sync: D:\\Backups -> NAS", r"D:\Backups", nas_target_dir, progress_callback=progress_callback, initial_count=len(pairs))
@@ -142,13 +143,13 @@ def generate_full_audit_report(progress_callback=None):
 
     endnote_src = r"D:\Endnote" if os.path.exists(r"D:\Endnote") else r"D:\Backups\Documents\Endnote"
     print(" -> Collecting file pairs for EndNote vs NAS...", flush=True)
-    e_pairs = collect_fast_pairs("SAN Sync: EndNote -> NAS", endnote_src, r"\\Synology_NAS\Videos and pics\Endnote", progress_callback=progress_callback, initial_count=len(pairs))
+    e_pairs = collect_fast_pairs("SAN Sync: EndNote -> NAS", endnote_src, os.path.join(nas_target_dir, "EndNote"), progress_callback=progress_callback, initial_count=len(pairs))
     pairs.extend(e_pairs)
     print(f"    Collected {len(e_pairs):,} file pairs for EndNote.", flush=True)
 
     quicken_src = r"C:\Users\Paul Dexter\OneDrive\Finances and family\Quicken"
     print(" -> Collecting file pairs for Quicken vs NAS...", flush=True)
-    q_pairs = collect_fast_pairs("SAN Sync: Quicken -> NAS", quicken_src, r"\\Synology_NAS\Videos and pics\Quicken", progress_callback=progress_callback, initial_count=len(pairs))
+    q_pairs = collect_fast_pairs("SAN Sync: Quicken -> NAS", quicken_src, os.path.join(nas_target_dir, "Quicken"), progress_callback=progress_callback, initial_count=len(pairs))
     pairs.extend(q_pairs)
     print(f"    Collected {len(q_pairs):,} file pairs for Quicken.", flush=True)
 

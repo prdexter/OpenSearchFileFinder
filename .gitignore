@@ -23,6 +23,7 @@ sync_audit_report.txt
 
 # Machine-specific configuration and generated local reports
 /indexer_config.json
+/backup_state.json
 /phi_scan_summary.json
 /overnight_maintenance_report.txt
 /no_phi_fields.txt
@@ -35,3 +36,5 @@ sync_audit_report.txt
 .agents/
 .codex/
 .pytest_cache/
+
+/backup_state.lock

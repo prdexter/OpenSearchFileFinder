@@ -87,6 +87,10 @@ Backup errors propagate to the final app status. Windows permission repair can b
 
 `run_overnight_maintenance.py` and `Run_Overnight_Maintenance.bat` perform ingestion and thumbnail maintenance. The `allfields*.py` scripts are local PHI field-review utilities; review their input/output paths before running them.
 
+To rerun backups without rebuilding the search index, run `python rerun_backups.py`. It refreshes local document copies, transfers Documents, Active research, EndNote, and Quicken beneath the configured NAS root, and independently compares each destination using Robocopy list-only verification. Verification checks file sizes and modified times, not cryptographic hashes. Cloud-only placeholders are excluded and their count is recorded.
+
+The search page displays the latest backup attempt and its date separately from a previous success. The NAS destination is probed in the background about every 15 seconds; a prior success is never used as the result of a failed or incomplete latest attempt. `backup_state.json` is local runtime state and is not tracked in Git.
+
 ## Tests
 
 On Windows, from the project directory:
@@ -100,3 +104,22 @@ The suite includes small temporary-file Robocopy and permission-helper tests. It
 ## 📄 License
 
 Distributed under the **Apache 2.0 License**. See [`LICENSE`](LICENSE) for details.
+
+
+### Daily NAS backup retention
+
+With `nas_dated_backups: true` (the default for the configured NAS destination),
+`network_backup_target` remains the base `\\Synology_NAS\Data\Backups`.
+Full backup runs use sibling folders such as `Backups_2026_12_11`, chosen from
+Eastern time at the start of the attempt. Same-day runs update that folder.
+All four categories are copied and compared before retention runs. After verification,
+the app keeps the ten newest app-managed dated folders (including today's folder),
+removing the oldest excess dates. A failed transfer or verification never triggers
+cleanup; cleanup errors fail the latest attempt. A per-PC lock prevents overlapping
+full backup runs. Active research-only retries do not trigger retention.
+Each dated folder is an independent copy, with the usual file exclusions.
+The ownership marker `.opensearch-backup.json` protects unrelated folders from cleanup;
+unmanaged dated folders and the original undated `Backups` folder are left alone.
+An incomplete app-managed date is eligible for cleanup only after a later full run
+verifies successfully. Ten completed dates plus a pending new date can temporarily
+coexist. No older dates are fabricated from today's files.

@@ -7,6 +7,8 @@ import sys
 import time
 import subprocess
 import psutil
+from backup_state import configured_target, DEFAULT_TARGET
+NETWORK_TARGET = configured_target() or DEFAULT_TARGET
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -22,17 +24,17 @@ if hasattr(sys.stderr, 'reconfigure'):
 # Quicken Backup Paths
 QUICKEN_SRC = r"C:\Users\Paul Dexter\OneDrive\Finances and family\Quicken"
 QUICKEN_LOCAL_DST = r"D:\Quicken"
-QUICKEN_NAS_DST = r"\\Synology_NAS\Videos and pics\Quicken"
+QUICKEN_NAS_DST = os.path.join(NETWORK_TARGET, "Quicken")
 
 # EndNote Backup Paths
 ENDNOTE_SRC = r"D:\Endnote"
 ENDNOTE_FALLBACK_SRC = r"D:\Backups\Documents\Endnote"
 ENDNOTE_LOCAL_DST = r"D:\Endnote"
-ENDNOTE_NAS_DST = r"\\Synology_NAS\Videos and pics\Endnote"
+ENDNOTE_NAS_DST = os.path.join(NETWORK_TARGET, "EndNote")
 
 # Documents Backup Paths
 DOCS_SRC = r"D:\Backups"
-DOCS_NAS_DST = r"\\Synology_NAS\Videos and pics\Backups"
+DOCS_NAS_DST = NETWORK_TARGET
 
 LOG_FILE = os.path.join(os.path.dirname(__file__), "robocopy_monitor.log")
 

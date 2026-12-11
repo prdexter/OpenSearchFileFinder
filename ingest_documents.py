@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+import backup_state
 
 from opensearchpy import OpenSearch, helpers
 from PIL import Image, ImageDraw, ImageFont, ImageStat
@@ -1183,7 +1184,7 @@ def send_email_alert(subject: str, body_text: str, recipient: str = ALERT_EMAIL_
             print(f"[-] Email alert fallback error: {e2}")
 
 
-def build_san_summary_dict(network_target: str = r"\\Synology_NAS\Videos and pics\Backups"):
+def build_san_summary_dict(network_target: str = backup_state.DEFAULT_TARGET):
     san_summary = {}
     local_backups = r"D:\Backups"
     f1, t1, p1 = get_latest_file_info(local_backups)
@@ -1205,7 +1206,7 @@ def build_san_summary_dict(network_target: str = r"\\Synology_NAS\Videos and pic
         "latest_path": p2
     }
     endnote_src = r"D:\Endnote" if os.path.exists(r"D:\Endnote") else r"D:\Backups\Documents\Endnote"
-    endnote_nas = r"\\Synology_NAS\Videos and pics\Endnote"
+    endnote_nas = os.path.join(network_target, "EndNote")
     f3, t3, p3 = get_latest_file_info(endnote_src)
     san_summary["EndNote"] = {
         "source": endnote_src,
@@ -1215,7 +1216,7 @@ def build_san_summary_dict(network_target: str = r"\\Synology_NAS\Videos and pic
         "latest_path": p3
     }
     quicken_src = r"C:\Users\Paul Dexter\OneDrive\Finances and family\Quicken"
-    quicken_nas = r"\\Synology_NAS\Videos and pics\Quicken"
+    quicken_nas = os.path.join(network_target, "Quicken")
     f4, t4, p4 = get_latest_file_info(quicken_src)
     san_summary["Quicken"] = {
         "source": quicken_src,
@@ -1345,16 +1346,20 @@ def active_research_backup_command(network_target: str) -> list:
         "/MIR", "/FFT", "/DCOPY:DA", "/R:1", "/W:2", "/MT:32",
         "/XD", "__pycache__", ".git", "node_modules", ".venv", "venv", ".cache",
         ".cache_thumbnails", "appdata", "identified", "scratch", "temp",
-        "/XF", "indexer_config.json", "indexer_progress.json", "sync_progress.json",
-        "robocopy_monitor.log", "sync_audit_report.txt",
+        "/XF", ".opensearch-backup.json", "backup_state.lock", "backup_state.json", "indexer_config.json", "indexer_progress.json", "sync_progress.json",
+        "robocopy_monitor.log", "indexer_run.log", "sync_audit_report.txt",
     ]
 
 
-def sync_to_network_target(backup_dir: str, network_target: str, net_user: str = None, net_pass: str = None, alert_email: str = ALERT_EMAIL_RECIPIENT, smtp_server: str = "mail-relay.iu.edu"):
+def sync_to_network_target(backup_dir: str, network_target: str, net_user: str = None, net_pass: str = None, alert_email: str = ALERT_EMAIL_RECIPIENT, smtp_server: str = "mail-relay.iu.edu", attempt=None):
+    attempt = attempt if attempt is not None else backup_state.begin_attempt(network_target)
+    network_target = attempt['target']
     if not backup_dir or not os.path.exists(backup_dir):
+        backup_state.finish_attempt(attempt, f"Local backup directory is missing: {backup_dir}")
         raise RuntimeError(f"Backup directory '{backup_dir}' does not exist; network backup cannot run")
     if not network_target:
-        return
+        backup_state.finish_attempt(attempt, "No NAS destination configured")
+        raise RuntimeError("No NAS destination configured")
 
     print(f"\n[*] Starting backup sync from '{backup_dir}' to network target '{network_target}' (Max retries: 1)...")
     import subprocess
@@ -1369,21 +1374,30 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
 
     sync_failed = False
     failure_reason = ""
-    san_summary = build_san_summary_dict(network_target)
+    san_summary = {}
     cum_copied = 0
     cum_skipped = 0
     failures = []
+    nas_commands = []
 
     def run_checked(cmd, **kwargs):
         result = run_robocopy_with_live_progress(cmd, **kwargs)
         if not 0 <= result[0] <= 7:
             failures.append(f"{kwargs.get('label', 'Backup')}: Robocopy code {result[0]}")
+        if cmd[2].startswith('\\\\'):
+            job = {'label': kwargs.get('label', 'Backup'), 'source': cmd[1], 'target': cmd[2],
+                   'copy_exit_code': result[0]}
+            attempt['jobs'].append(job)
+            nas_commands.append((cmd, job))
+            backup_state.save_state(attempt)
         return result
 
     try:
+        san_summary = build_san_summary_dict(network_target)
         if sys.platform != 'win32':
             raise RuntimeError("NAS backup requires Windows Robocopy")
         os.makedirs(network_target, exist_ok=True)
+        backup_state.backup_rotation.prepare(attempt)
 
         # Launch Audit report scanner asynchronously in background thread so Robocopy starts immediately
         try:
@@ -1391,7 +1405,7 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
             from generate_sync_audit_report import generate_full_audit_report
             def _async_audit():
                 try:
-                    generate_full_audit_report()
+                    generate_full_audit_report(network_target=network_target)
                 except Exception as e_bg:
                     print(f"[-] Background audit scanner error: {e_bg}")
             audit_thread = threading.Thread(target=_async_audit, daemon=True)
@@ -1402,7 +1416,7 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
         # 1. Direct SAN Sync for D:\Backups
         local_backups_root = os.path.dirname(backup_dir) if backup_dir.lower().endswith(r"\documents") else backup_dir
         if sys.platform == 'win32':
-            cmd = ["robocopy", local_backups_root, network_target, "/MIR", "/FFT", "/DCOPY:DA", "/R:1", "/W:2", "/MT:32", "/XD", "__pycache__", ".git", "node_modules", ".venv", "venv", ".cache", ".cache_thumbnails", "appdata", "identified", "scratch", "temp", "Active research", "EndNote", "Quicken", "/XF", "indexer_config.json", "indexer_progress.json", "sync_progress.json", "robocopy_monitor.log", "sync_audit_report.txt"]
+            cmd = ["robocopy", local_backups_root, network_target, "/MIR", "/FFT", "/DCOPY:DA", "/R:1", "/W:2", "/MT:32", "/XD", "__pycache__", ".git", "node_modules", ".venv", "venv", ".cache", ".cache_thumbnails", "appdata", "identified", "scratch", "temp", "Active research", "EndNote", "Quicken", "/XF", ".opensearch-backup.json", "backup_state.lock", "backup_state.json", "indexer_config.json", "indexer_progress.json", "sync_progress.json", "robocopy_monitor.log", "sync_audit_report.txt"]
             code, c1, s1 = run_checked(cmd, label=f"Syncing backups to '{network_target}'", base_copied=cum_copied, base_skipped=cum_skipped, san_summary=san_summary)
             cum_copied += c1
             cum_skipped += s1
@@ -1448,7 +1462,7 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
         # 3. Direct SAN Sync for EndNote Library & Articles
         endnote_src = r"D:\Endnote"
         endnote_fallback = r"D:\Backups\Documents\Endnote"
-        endnote_nas_dst = r"\\Synology_NAS\Videos and pics\Endnote"
+        endnote_nas_dst = os.path.join(network_target, "EndNote")
         src_e = endnote_src if os.path.exists(endnote_src) else endnote_fallback
         endnote_local_dst = r"D:\Endnote"
         if os.path.exists(src_e) and sys.platform == 'win32':
@@ -1481,7 +1495,7 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
         # 4. Direct SAN Sync for Quicken
         quicken_src = r"C:\Users\Paul Dexter\OneDrive\Finances and family\Quicken"
         quicken_local_dst = r"D:\Quicken"
-        quicken_nas_dst = r"\\Synology_NAS\Videos and pics\Quicken"
+        quicken_nas_dst = os.path.join(network_target, "Quicken")
         if os.path.exists(quicken_src) and sys.platform == 'win32':
             print(f"[*] Syncing Quicken from '{quicken_src}' to SAN target '{quicken_nas_dst}'...")
             cmd_q1 = ["robocopy", quicken_src, quicken_local_dst, "/E", "/FFT", "/DCOPY:DA", "/R:1", "/W:2", "/MT:32", "/NFL", "/NDL"]
@@ -1521,9 +1535,26 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
             print("------------------------------------------------------------------------------------------")
         print("==========================================================================================\n")
 
-        # Save summary to progress JSON for UI consumption
+        # Independently compare every NAS source/destination without copying or deleting.
+        for command, job in nas_commands:
+            if not 0 <= job['copy_exit_code'] <= 7:
+                continue
+            verification = command + ['/L']
+            code, _, _ = run_robocopy_with_live_progress(
+                verification, label='Verifying: ' + job['label'], san_summary=san_summary)
+            job['verification_exit_code'] = code
+            job['verified_at'] = time.time()
+            backup_state.save_state(attempt)
+            # /E backups can retain extra destination files (code 2); remaining
+            # copies, mismatches, or read failures must never count as verified.
+            if code not in (0, 2):
+                failures.append(f"Verification failed for {job['target']}: Robocopy code {code}")
+
         if failures:
             raise RuntimeError("; ".join(failures))
+        backup_state.backup_rotation.retain_verified(attempt)
+        if not backup_state.finish_attempt(attempt):
+            raise RuntimeError("Not all NAS backup jobs were verified")
         write_progress(True, 0, 0, 0, "SAN backup jobs succeeded; finalizing...", san_summary=san_summary)
 
     except Exception as e:
@@ -1532,9 +1563,11 @@ def sync_to_network_target(backup_dir: str, network_target: str, net_user: str =
         print(f"[-] Network backup sync failed: {e}")
 
     if sync_failed:
+        backup_state.finish_attempt(attempt, failure_reason)
         write_progress(False, 0, 0, 0, "❌ NAS backup failed", san_summary=san_summary,
                        status="failed", error_details=failure_reason)
         raise RuntimeError(f"NAS backup failed: {failure_reason}")
+    return attempt
 
 
 def backup_full_directory(src_dir: str, backup_dir: str):
@@ -1660,6 +1693,7 @@ def main():
     total_scanned = 0
     total_indexed = 0
     total_skipped = 0
+    nas_attempt = None
 
     try:
         config_backup_dir = r"D:\Backups\Documents"
@@ -1683,6 +1717,9 @@ def main():
             args.dir = [r"D:\Active research"]
 
         backup_dir = args.backup_dir or config_backup_dir
+        planned_target = args.network_target or config_network_target
+        if planned_target:
+            nas_attempt = backup_state.begin_attempt(planned_target)
         raw_exclude_exts = args.exclude_backup_ext if args.exclude_backup_ext is not None else config_exclude_exts
         exclude_backup_exts = {ext.lower() if ext.startswith('.') else f".{ext.lower()}" for ext in raw_exclude_exts}
 
@@ -1885,6 +1922,9 @@ def main():
                 write_progress(True, total_scanned, total_indexed, total_skipped, f"⚡ Phase 2/3: Full backup of '{folder_name}' (all file types)...")
                 backup_full_directory(src, backup_dir)
 
+        if BACKUP_FAILURES:
+            raise RuntimeError(f"{len(BACKUP_FAILURES)} local file backup(s) failed: " + "; ".join(BACKUP_FAILURES[:5]))
+
         # Phase 3: Optional Network Backup Sync Phase
         net_target = args.network_target or config_network_target
         if net_target and (not backup_dir or not os.path.exists(backup_dir)):
@@ -1899,9 +1939,11 @@ def main():
                     net_target = None
             
             if net_target:
+                if nas_attempt:
+                    net_target = nas_attempt['target']
                 san_sum = build_san_summary_dict(net_target)
                 write_progress(True, total_scanned, total_indexed, total_skipped, f"⚡ Phase 3/3 Audit: Initializing NAS sync scan to '{net_target}'...", san_summary=san_sum)
-                sync_to_network_target(backup_dir, net_target)
+                sync_to_network_target(backup_dir, net_target, attempt=nas_attempt)
 
         if BACKUP_FAILURES:
             raise RuntimeError(f"{len(BACKUP_FAILURES)} local file backup(s) failed: " + "; ".join(BACKUP_FAILURES[:5]))
@@ -1911,6 +1953,8 @@ def main():
         write_progress(False, total_scanned, total_indexed, total_skipped, final_msg, status="completed")
     except Exception as e:
         import traceback
+        if nas_attempt is not None:
+            backup_state.finish_attempt(nas_attempt, str(e))
         tb = traceback.format_exc()
         print(f"[-] Fatal error during indexing: {e}\n{tb}", file=sys.stderr)
         err_msg = f"❌ Indexing/Backup Failed: {str(e)[:80]}"

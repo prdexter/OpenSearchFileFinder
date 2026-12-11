@@ -16,7 +16,14 @@ import ingest_documents as indexer
 
 
 class BackupStatusTests(unittest.TestCase):
-    def run_network_jobs(self, codes):
+    def setUp(self):
+        self.state_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state_directory.cleanup)
+        self.state_patch = patch.object(indexer.backup_state, 'STATE_FILE', Path(self.state_directory.name) / 'state.json')
+        self.state_patch.start()
+        self.addCleanup(self.state_patch.stop)
+
+    def run_network_jobs(self, codes, target=r'\\NAS\Backups'):
         with contextlib.ExitStack() as stack:
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(patch.object(indexer.os.path, "exists", side_effect=lambda p: p != r"D:\Endnote"))
@@ -25,12 +32,12 @@ class BackupStatusTests(unittest.TestCase):
             stack.enter_context(patch.object(indexer, "get_latest_file_info", return_value=("file", "time", "path")))
             stack.enter_context(patch("threading.Thread"))
             runner = stack.enter_context(patch.object(indexer, "run_robocopy_with_live_progress",
-                side_effect=[(code, 0, 0) for code in codes]))
+                side_effect=[(code, 0, 0) for code in codes] + [(0, 0, 0)] * 4))
             progress = stack.enter_context(patch.object(indexer, "write_progress"))
             try:
-                indexer.sync_to_network_target(r"D:\Backups\Documents", r"\\NAS\Backups")
+                indexer.sync_to_network_target(r"D:\Backups\Documents", target)
             except RuntimeError:
-                self.assertEqual(runner.call_count, 6, "A failed job must not prevent checking other jobs")
+                self.assertGreaterEqual(runner.call_count, 6, "A failed job must not prevent checking other jobs")
                 self.assertEqual(progress.call_args.kwargs["status"], "failed")
                 raise
             return runner, progress
@@ -47,8 +54,70 @@ class BackupStatusTests(unittest.TestCase):
     def test_robocopy_success_codes_are_accepted_without_premature_completion(self):
         for code in (0, 1, 7):
             runner, progress = self.run_network_jobs([code] * 6)
-            self.assertEqual(runner.call_count, 6)
+            self.assertEqual(runner.call_count, 10)
             self.assertTrue(progress.call_args.args[0], "Only main may publish final completion")
+            state = indexer.backup_state.load_state()
+            self.assertEqual(state['status'], 'succeeded')
+            self.assertEqual(len(state['jobs']), 4)
+            self.assertTrue(all(job['target'].startswith(r'\\NAS\Backups') for job in state['jobs']))
+
+    def test_failed_verification_overrides_previous_success(self):
+        self.run_network_jobs([0] * 6)
+        previous_success = indexer.backup_state.load_state()['last_success']
+        # Six copy jobs pass, but the first NAS comparison finds pending copies.
+        with self.assertRaisesRegex(RuntimeError, 'Verification failed'):
+            self.run_network_jobs([0] * 6 + [1, 0, 0, 0])
+        state = indexer.backup_state.load_state()
+        self.assertEqual(state['status'], 'failed')
+        self.assertEqual(state['last_success'], previous_success)
+
+    def test_changing_runtime_log_excluded_from_copy_and_verification(self):
+        runner, _ = self.run_network_jobs([0] * 6)
+        active_commands = [call.args[0] for call in runner.call_args_list
+                           if call.args[0][1] == r'D:\Active research']
+        self.assertEqual(len(active_commands), 2)
+        self.assertNotIn('/L', active_commands[0])
+        self.assertIn('/L', active_commands[1])
+        for command in active_commands:
+            self.assertIn('indexer_run.log', command[command.index('/XF') + 1:])
+            self.assertNotIn('*.log', command)
+
+    def test_retention_failure_is_reported_as_latest_failure(self):
+        self.run_network_jobs([0] * 6)
+        previous = indexer.backup_state.load_state()['last_success']
+        with patch.object(indexer.backup_state.backup_rotation, 'retain_verified',
+                          side_effect=PermissionError('Retention deletion denied')):
+            with self.assertRaisesRegex(RuntimeError, 'Retention deletion denied'):
+                self.run_network_jobs([0] * 6)
+        state = indexer.backup_state.load_state()
+        self.assertEqual(state['status'], 'failed')
+        self.assertEqual(state['last_success'], previous)
+
+    def test_daily_destination_used_by_all_copy_and_verification_jobs(self):
+        rotation = indexer.backup_state.backup_rotation
+        with patch.object(rotation, 'enabled', return_value=True), \
+             patch.object(rotation, 'prepare'), \
+             patch.object(rotation, 'retain_verified') as retain:
+            runner, _ = self.run_network_jobs([0] * 6, target=r'\\NAS\Data\Backups')
+        state = indexer.backup_state.load_state()
+        self.assertRegex(state['target'], r'Backups_\d{4}_\d{2}_\d{2}$')
+        nas_commands = [call.args[0] for call in runner.call_args_list if call.args[0][2].startswith('\\\\')]
+        self.assertEqual(len(nas_commands), 8)
+        self.assertTrue(all(command[2].startswith(state['target']) for command in nas_commands))
+        self.assertTrue(rotation.verified_jobs(retain.call_args.args[0]))
+
+    def test_failure_before_nas_phase_marks_latest_attempt_failed(self):
+        self.run_network_jobs([0] * 6)
+        with patch.object(sys, 'argv', ['ingest_documents.py', '--dir', 'unused', '--network-target', r'\\NAS\Data\Backups', '--no-pause-sync']), \
+             patch.object(indexer, 'get_opensearch_client', side_effect=RuntimeError('Index unavailable')), \
+             patch.object(indexer, 'prevent_sleep'), patch.object(indexer, 'allow_sleep'), \
+             patch.object(indexer, 'write_progress'), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'Index unavailable'):
+                indexer.main()
+        state = indexer.backup_state.load_state()
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('Index unavailable', state['error'])
 
     def test_full_directory_failure_propagates(self):
         with patch.object(indexer.os.path, "exists", return_value=True), \
